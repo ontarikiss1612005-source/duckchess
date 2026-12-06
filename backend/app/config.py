@@ -8,6 +8,8 @@ from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app import __version__
+
 
 SOURCE_BACKEND_DIR = Path(__file__).resolve().parents[1]
 SOURCE_PROJECT_DIR = SOURCE_BACKEND_DIR.parent
@@ -33,6 +35,10 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "ChessAI"
+    app_version: str = __version__
+    update_check_enabled: bool = True
+    update_repo: str = "duckconvitt/duckchess"
+    update_check_timeout_sec: float = Field(default=6.0, ge=1.0, le=30.0)
     host: str = "127.0.0.1"
     port: int = 8000
     log_level: str = "INFO"

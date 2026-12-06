@@ -6,8 +6,8 @@ from typing import Any
 
 import chess
 import mss
-from PySide6.QtCore import QDir, QLockFile, QObject, QRect, QSettings, QTimer, Qt, Signal
-from PySide6.QtGui import QCloseEvent, QFont, QGuiApplication, QIcon, QPixmap
+from PySide6.QtCore import QDir, QLockFile, QObject, QRect, QSettings, QTimer, QUrl, Qt, Signal
+from PySide6.QtGui import QCloseEvent, QDesktopServices, QFont, QGuiApplication, QIcon, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -31,6 +32,7 @@ from app.config import settings
 from app.desktop.openings import BLACK_OPENINGS, WHITE_OPENINGS, apply_opening_preference
 from app.desktop.play_tab import SnapshotPlayTab
 from app.desktop.tactics_tab import TacticsTab
+from app.desktop.updater import UpdateChecker, UpdateInfo, is_safe_release_url
 from app.desktop.widgets import BoardOverlayWindow, ChessBoardWidget, EvalBarWidget
 from app.desktop.worker import DesktopAnalyzerWorker, ScreenRegion
 
@@ -195,7 +197,7 @@ class SingleInstanceGuard(QObject):
 
 
 class DesktopMainWindow(QMainWindow):
-    def __init__(self) -> None:
+    def __init__(self, *, auto_check_updates: bool | None = None) -> None:
         super().__init__()
         self.setWindowTitle("duckchess — Desktop Analyzer")
         logo_path = _resolve_logo_path()
@@ -219,6 +221,22 @@ class DesktopMainWindow(QMainWindow):
         self._best_move: str | None = None
         self._overlay: BoardOverlayWindow | None = None
         self._settings_dialog: QDialog | None = None
+        self._update_dialog: QDialog | None = None
+        self._available_update: UpdateInfo | None = None
+        self._auto_check_updates = (
+            settings.update_check_enabled
+            if auto_check_updates is None
+            else bool(auto_check_updates)
+        )
+        self._update_checker = UpdateChecker(
+            repo=settings.update_repo,
+            current_version=settings.app_version,
+            timeout_sec=settings.update_check_timeout_sec,
+            parent=self,
+        )
+        self._update_timer = QTimer(self)
+        self._update_timer.setSingleShot(True)
+        self._update_timer.setInterval(1500)
         self._latest_suggestions: list[dict[str, Any]] = []
         self._latest_premove: tuple[str, str] | None = None
         self._latest_evaluation: dict[str, object] | None = None
@@ -234,6 +252,8 @@ class DesktopMainWindow(QMainWindow):
         self._status_changed(
             "Bấm Đồng bộ ván đấu để tự tìm bàn cờ và bắt đầu phân tích"
         )
+        if self._auto_check_updates and self.auto_update_checkbox.isChecked():
+            self._update_timer.start()
 
     def _build_ui(self) -> None:
         outer = QWidget()
@@ -260,7 +280,7 @@ class DesktopMainWindow(QMainWindow):
         title_box.setSpacing(0)
         title = QLabel("duckchess")
         title.setObjectName("appTitle")
-        subtitle = QLabel("DESKTOP REAL-TIME ANALYZER")
+        subtitle = QLabel(f"DESKTOP ANALYZER · v{settings.app_version}")
         subtitle.setObjectName("eyebrow")
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
@@ -272,6 +292,29 @@ class DesktopMainWindow(QMainWindow):
         self.settings_button.setToolTip("Cài đặt phân tích & hiển thị")
         header.addWidget(self.settings_button)
         outer_layout.addLayout(header)
+
+        self.update_banner = QFrame()
+        self.update_banner.setObjectName("updateBanner")
+        banner_layout = QHBoxLayout(self.update_banner)
+        banner_layout.setContentsMargins(10, 7, 10, 7)
+        banner_layout.setSpacing(6)
+        self.update_banner_label = QLabel("")
+        self.update_banner_label.setObjectName("updateBannerText")
+        self.update_banner_label.setWordWrap(True)
+        self.update_details_button = QPushButton("Chi tiết")
+        self.update_details_button.setObjectName("bannerButton")
+        self.update_download_button = QPushButton("Tải về")
+        self.update_download_button.setObjectName("accentButton")
+        self.update_dismiss_button = QPushButton("✕")
+        self.update_dismiss_button.setObjectName("bannerCloseButton")
+        self.update_dismiss_button.setFixedSize(26, 26)
+        self.update_dismiss_button.setToolTip("Bỏ qua phiên bản này")
+        banner_layout.addWidget(self.update_banner_label, 1)
+        banner_layout.addWidget(self.update_details_button)
+        banner_layout.addWidget(self.update_download_button)
+        banner_layout.addWidget(self.update_dismiss_button)
+        self.update_banner.setVisible(False)
+        outer_layout.addWidget(self.update_banner)
 
         self.tabs = QTabWidget()
         outer_layout.addWidget(self.tabs, 1)
@@ -460,6 +503,32 @@ class DesktopMainWindow(QMainWindow):
         )
         card_layout.addWidget(self.eval_bar_checkbox)
 
+        update_caption = QLabel("CẬP NHẬT PHIÊN BẢN")
+        update_caption.setObjectName("eyebrow")
+        card_layout.addWidget(update_caption)
+
+        self.auto_update_checkbox = QCheckBox(
+            "Tự động kiểm tra cập nhật khi mở ứng dụng"
+        )
+        self.auto_update_checkbox.setChecked(True)
+        card_layout.addWidget(self.auto_update_checkbox)
+
+        update_row = QHBoxLayout()
+        version_label = QLabel(f"Phiên bản hiện tại: v{settings.app_version}")
+        version_label.setObjectName("muted")
+        self.check_update_button = QPushButton("Kiểm tra cập nhật")
+        self.check_update_button.setObjectName("primaryButton")
+        update_row.addWidget(version_label)
+        update_row.addStretch()
+        update_row.addWidget(self.check_update_button)
+        card_layout.addLayout(update_row)
+
+        self.update_status_label = QLabel("")
+        self.update_status_label.setObjectName("helpText")
+        self.update_status_label.setWordWrap(True)
+        self.update_status_label.setVisible(False)
+        card_layout.addWidget(self.update_status_label)
+
         dialog_layout.addWidget(card)
 
         close_row = QHBoxLayout()
@@ -478,6 +547,136 @@ class DesktopMainWindow(QMainWindow):
         self._settings_dialog.show()
         self._settings_dialog.raise_()
         self._settings_dialog.activateWindow()
+
+    def _auto_update_toggled(self, checked: bool) -> None:
+        self._settings.setValue("update/auto_check", checked)
+
+    def _maybe_auto_check_updates(self) -> None:
+        if self._auto_check_updates and self.auto_update_checkbox.isChecked():
+            self._update_checker.check_async(manual=False)
+
+    def _manual_check_updates(self) -> None:
+        if self._update_checker.check_async(manual=True):
+            self.check_update_button.setEnabled(False)
+            self.update_status_label.setText("Đang kiểm tra bản cập nhật mới…")
+            self.update_status_label.setVisible(True)
+
+    def _on_update_available(self, info: UpdateInfo, manual: bool) -> None:
+        self.check_update_button.setEnabled(True)
+        self._available_update = info
+        skipped = str(self._settings.value("update/skipped_version", "") or "")
+        message = (
+            f"Có bản cập nhật mới v{info.latest_version} "
+            f"(hiện tại v{info.current_version})"
+        )
+        self.update_status_label.setText(f"{message}.")
+        self.update_status_label.setVisible(True)
+        if not manual and skipped == info.latest_version:
+            return
+        self.update_banner_label.setText(message)
+        self.update_banner.setVisible(True)
+        if manual:
+            self._open_update_dialog()
+
+    def _on_up_to_date(self, current_version: str, manual: bool) -> None:
+        self.check_update_button.setEnabled(True)
+        if manual:
+            self.update_status_label.setText(
+                f"Bạn đang dùng phiên bản mới nhất (v{current_version})."
+            )
+            self.update_status_label.setVisible(True)
+
+    def _on_update_check_failed(self, error_message: str, manual: bool) -> None:
+        self.check_update_button.setEnabled(True)
+        if manual:
+            self.update_status_label.setText(
+                f"Không thể kiểm tra cập nhật: {error_message}"
+            )
+            self.update_status_label.setVisible(True)
+
+    def _dismiss_update_banner(self) -> None:
+        self.update_banner.setVisible(False)
+        if self._available_update is not None:
+            self._settings.setValue(
+                "update/skipped_version", self._available_update.latest_version
+            )
+
+    @staticmethod
+    def _open_update_url(url: str) -> None:
+        if is_safe_release_url(url):
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _download_available_update(self) -> None:
+        if self._available_update is None:
+            return
+        target = self._available_update.download_url or self._available_update.release_url
+        self._open_update_url(target)
+
+    def _open_update_dialog(self) -> None:
+        info = self._available_update
+        if info is None:
+            return
+        if self._update_dialog is not None:
+            self._update_dialog.close()
+            self._update_dialog.deleteLater()
+            self._update_dialog = None
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Cập nhật duckchess")
+        dialog.setStyleSheet(STYLESHEET)
+        dialog.setMinimumWidth(380)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        card = QFrame()
+        card.setObjectName("card")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(12, 12, 12, 12)
+        card_layout.setSpacing(8)
+
+        heading = QLabel(f"Phiên bản mới v{info.latest_version}")
+        heading.setObjectName("turn")
+        subtext = QLabel(f"Phiên bản hiện tại: v{info.current_version}")
+        subtext.setObjectName("muted")
+        notes = QPlainTextEdit()
+        notes.setObjectName("releaseNotes")
+        notes.setReadOnly(True)
+        notes.setMinimumHeight(140)
+        notes.setPlainText(
+            info.release_notes or "Xem chi tiết thay đổi trên GitHub Releases."
+        )
+
+        card_layout.addWidget(heading)
+        card_layout.addWidget(subtext)
+        card_layout.addWidget(notes)
+        layout.addWidget(card)
+
+        actions = QHBoxLayout()
+        skip_button = QPushButton("Bỏ qua bản này")
+        github_button = QPushButton("Xem trên GitHub")
+        download_button = QPushButton("Tải bản cài đặt")
+        download_button.setObjectName("accentButton")
+        later_button = QPushButton("Để sau")
+
+        skip_button.clicked.connect(
+            lambda: (self._dismiss_update_banner(), dialog.close())
+        )
+        github_button.clicked.connect(lambda: self._open_update_url(info.release_url))
+        download_button.clicked.connect(self._download_available_update)
+        later_button.clicked.connect(dialog.close)
+
+        actions.addWidget(skip_button)
+        actions.addStretch()
+        actions.addWidget(github_button)
+        actions.addWidget(download_button)
+        actions.addWidget(later_button)
+        layout.addLayout(actions)
+
+        self._update_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _ensure_overlay(self) -> BoardOverlayWindow:
         if self._overlay is None:
@@ -598,6 +797,15 @@ class DesktopMainWindow(QMainWindow):
         self.arrow_opacity_slider.valueChanged.connect(self._arrow_opacity_changed)
         self.overlay_checkbox.toggled.connect(self._overlay_toggled)
         self.eval_bar_checkbox.toggled.connect(self._eval_bar_toggled)
+        self.auto_update_checkbox.toggled.connect(self._auto_update_toggled)
+        self.check_update_button.clicked.connect(self._manual_check_updates)
+        self.update_details_button.clicked.connect(self._open_update_dialog)
+        self.update_download_button.clicked.connect(self._download_available_update)
+        self.update_dismiss_button.clicked.connect(self._dismiss_update_banner)
+        self._update_timer.timeout.connect(self._maybe_auto_check_updates)
+        self._update_checker.update_available.connect(self._on_update_available)
+        self._update_checker.up_to_date.connect(self._on_up_to_date)
+        self._update_checker.check_failed.connect(self._on_update_check_failed)
 
         signals = self._worker.signals
         signals.state_changed.connect(self._state_changed)
@@ -1004,6 +1212,10 @@ class DesktopMainWindow(QMainWindow):
         self.eval_bar_checkbox.blockSignals(True)
         self.eval_bar_checkbox.setChecked(bool(eval_bar_enabled))
         self.eval_bar_checkbox.blockSignals(False)
+        auto_update_enabled = self._settings.value("update/auto_check", True, type=bool)
+        self.auto_update_checkbox.blockSignals(True)
+        self.auto_update_checkbox.setChecked(bool(auto_update_enabled))
+        self.auto_update_checkbox.blockSignals(False)
         self.eval_bar.setVisible(bool(eval_bar_enabled))
         self.play_tab.eval_bar.setVisible(bool(eval_bar_enabled))
         saved_white_open = str(self._settings.value("openings/white", "") or "")
@@ -1053,6 +1265,12 @@ class DesktopMainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._settings.setValue("windowGeometry", self.saveGeometry())
+        self._update_timer.stop()
+        self._update_checker.close()
+        if self._update_dialog is not None:
+            self._update_dialog.close()
+            self._update_dialog.deleteLater()
+            self._update_dialog = None
         if self._settings_dialog is not None:
             self._settings_dialog.close()
             self._settings_dialog.deleteLater()
@@ -1104,6 +1322,14 @@ QLabel#badge {
 QFrame#card, QFrame#statusCard {
     background: #171b14; border: 1px solid #2a3025; border-radius: 11px;
 }
+QFrame#updateBanner {
+    background: #202819; border: 1px solid #53662f; border-radius: 10px;
+}
+QLabel#updateBannerText { color: #e9f2c8; font-size: 12px; font-weight: 600; }
+QPlainTextEdit#releaseNotes {
+    background: #0d100c; color: #e8ebe2; border: 1px solid #30372b;
+    border-radius: 7px; padding: 8px; font-size: 12px;
+}
 QLabel#muted { color: #929b89; font-size: 11px; }
 QLabel#turn { color: #e7eadf; font-size: 13px; font-weight: 700; }
 QLabel#statusText { color: #9ea695; font-size: 12px; }
@@ -1147,6 +1373,15 @@ QPushButton:hover { border-color: #778e37; background: #2b3225; }
 QPushButton:checked { background: #303925; color: #d9ff61; border-color: #778e37; }
 QPushButton:disabled { color: #697064; background: #191c17; border-color: #282d24; }
 QPushButton#primaryButton { background: #303925; border-color: #4e5d31; }
+QPushButton#bannerButton {
+    background: #2a3322; color: #e8ebe2; border: 1px solid #4e5d31;
+    border-radius: 7px; padding: 5px 9px; font-size: 12px; font-weight: 600;
+}
+QPushButton#bannerCloseButton {
+    background: transparent; color: #929b89; border: none;
+    border-radius: 6px; padding: 0px; font-size: 12px; font-weight: 700;
+}
+QPushButton#bannerCloseButton:hover { background: #2b3421; color: #f2f4eb; }
 QPushButton#navButton {
     background: #242422; color: #dcdad5; border: 1px solid #353532;
     border-radius: 7px; padding: 4px 0px; font-size: 16px; font-weight: 700;
